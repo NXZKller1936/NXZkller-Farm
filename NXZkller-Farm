@@ -1,0 +1,1311 @@
+-- NXZkller Farm 0.3.0 - own implementation, experimental game adapter.
+
+local Core = (function()
+-- Pure Lua: no Roblox services, executor functions or network access.
+local Core = {}
+Core.roles = {"Capitan", "Tripulante 1", "Tripulante 2", "Tripulante 3", "Tripulante 4"}
+
+function Core.validateRoster(roster, localId)
+    if type(roster) ~= "table" then return nil, "Configura las cinco cuentas." end
+    local seen, slot = {}, nil
+    for key in pairs(roster) do
+        if type(key) ~= "number" or key < 1 or key > 5 or key % 1 ~= 0 then
+            return nil, "Solo hay cinco plazas."
+        end
+    end
+    for index = 1, 5 do
+        local id = roster[index]
+        if type(id) ~= "number" or id ~= id or id <= 0 or id == math.huge or id % 1 ~= 0 then
+            return nil, "Falta una cuenta valida en " .. Core.roles[index] .. "."
+        end
+        if seen[id] then return nil, "Una cuenta no puede ocupar dos plazas." end
+        seen[id] = true
+        if id == localId then slot = index end
+    end
+    if not slot then return nil, "Tu cuenta no esta asignada a ninguna plaza." end
+    return slot
+end
+
+function Core.can(slot, action)
+    if type(slot) ~= "number" or slot % 1 ~= 0 or slot < 1 or slot > 5 then return false end
+    if action == "boat" or action == "drive" then return slot == 1 end
+    return action == "clue" or action == "fight"
+end
+
+local function key(action, id) return action .. ":" .. tostring(id) end
+
+function Core.receipt(ledger, action, id)
+    return ledger[key(action, id)]
+end
+
+function Core.claim(ledger, action, id)
+    local receiptKey = key(action, id)
+    if ledger[receiptKey] then return false end
+    -- No yield between checking and recording the intent.
+    ledger[receiptKey] = {state = "pending", detail = "Solicitud iniciada; no repetir."}
+    return true
+end
+
+function Core.settle(ledger, action, id, state, detail)
+    local receipt = Core.receipt(ledger, action, id)
+    if not receipt then return false end
+    receipt.state = state
+    receipt.detail = tostring(detail):sub(1, 240)
+    return true
+end
+
+function Core.nextAction(observation)
+    if observation.paused then return "paused" end
+    if observation.delivered then return "complete" end
+    if not observation.teamReady then return "wait-team" end
+    if not observation.alive then return "dead" end
+    if not observation.clue then return "clue" end
+    if observation.clue == "pending" then return "wait-clue" end
+    if observation.clue ~= "observed" then return "review-clue" end
+    if observation.boardingRequired then return "board" end
+    if observation.towing then return "return" end
+    if observation.towLost then return "lost-tow" end
+    if observation.heart or observation.recoveryPending then return "recover" end
+    if observation.target then return "fight" end
+    if not observation.boat then return "boat" end
+    if observation.dimension then return "enter" end
+    return "search"
+end
+
+return Core
+
+end)()
+
+local Recovery = (function()
+-- Policy only: physical discovery and input are implemented in expedition.lua.
+local Recovery = {}
+function Recovery.decide(state, obs, now)
+    if obs.paused then return "paused", "Control pausado." end
+    if not obs.captain then return "board-crew", "Tripulantes: regresar al barco del Capitan." end
+    if obs.linked then return "return", "Conexion fisica al corazon observada." end
+    if not obs.boat then return "wait-boat", "No se observa el Beast Hunter original; no se comprara otro." end
+    if not obs.heart then return "wait-heart", "Corazon no observable; no se presume entrega." end
+    if not obs.station then return "blocked", "No se identifica una estacion Harpoon unica en el barco." end
+    if not obs.distance or obs.distance ~= obs.distance then return "blocked", "Distancia al corazon desconocida." end
+    if obs.distance > 160 then
+        if not obs.pilot then return "board-pilot", "El Capitan vuelve al timon para acercar el barco." end
+        return "approach", "Acercando el Beast Hunter al corazon."
+    end
+    if not obs.operator then return "acquire", "Accediendo a la estacion del arpon." end
+    if not obs.input then return "blocked", "Este ejecutor no ofrece entrada virtual utilizable." end
+    if not obs.muzzle then return "blocked", "No se reconoce la orientacion de salida del arpon." end
+    if state.firedAt and now - state.firedAt < 4 then return "wait-link", "Disparo enviado; esperando una conexion fisica." end
+    if (state.shots or 0) >= 3 then return "blocked", "Tres disparos sin enganche observado. Detenido para diagnostico." end
+    if not obs.alignment or obs.alignment < 0.999 then return "aim", "Ajustando el arpon mediante los controles de movimiento." end
+    return "fire", "Arpon alineado; disparando una vez."
+end
+return Recovery
+
+end)()
+
+local Game = (function()
+-- Game integration is experimental until tested in the live game.
+-- Commands were independently identified in public references; no third-party code is loaded.
+local Game = {}
+Game.__index = Game
+
+local function part(instance)
+    if not instance then return nil end
+    if instance:IsA("BasePart") then return instance end
+    return instance:FindFirstChild("HumanoidRootPart") or instance:FindFirstChild("Head")
+        or instance:FindFirstChildWhichIsA("BasePart", true)
+end
+Game.part = part
+function Game.weaponStation(object, boat)
+    while object and object ~= boat do
+        local name = object.Name:lower()
+        if name:find("harpoon", 1, true) or name:find("cannon", 1, true) then return true end
+        object = object.Parent
+    end
+    return false
+end
+
+function Game.seatedMember(member, boat, pilot)
+    local character = member and member.Character
+    if not character or not boat then return false end
+    local function correctSeat(seat)
+        return seat and seat:IsDescendantOf(boat) and not Game.weaponStation(seat, boat)
+            and ((pilot and seat:IsA("VehicleSeat")) or (not pilot and seat:IsA("Seat")))
+    end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid and correctSeat(humanoid.SeatPart) then return true end
+    -- SeatPart is not a reliable observation for other clients; the replicated
+    -- SeatWeld can independently identify which character occupies a seat.
+    for _, seat in ipairs(boat:GetDescendants()) do
+        if correctSeat(seat) then
+            local weld = seat:FindFirstChild("SeatWeld")
+            if weld and weld:IsA("Weld") then
+                local a, b = weld.Part0, weld.Part1
+                if (a == seat and b and b:IsDescendantOf(character))
+                    or (b == seat and a and a:IsDescendantOf(character)) then return true end
+            end
+        end
+    end
+    return false
+end
+
+function Game:crewAboard(roster, boat)
+    for index = 2, 5 do
+        local member = self.players:GetPlayerByUserId(roster[index])
+        if not Game.seatedMember(member, boat, false) then
+            return false, "Esperando embarque de Tripulante " .. (index - 1) .. "."
+        end
+    end
+    return true
+end
+
+local function numberValue(instance, name)
+    local value = instance and instance:FindFirstChild(name)
+    if value and (value:IsA("NumberValue") or value:IsA("IntValue")) then return value.Value end
+    return nil
+end
+
+function Game.new(core, session, player)
+    return setmetatable({core = core, session = session, player = player,
+        players = game:GetService("Players"), rs = game:GetService("ReplicatedStorage"),
+        tweenService = game:GetService("TweenService"), inventoryAt = -100,
+        scanAt = -100, keys = {}, combatAt = -100}, Game)
+end
+
+function Game:character()
+    local character = self.player.Character
+    return character, character and character:FindFirstChildOfClass("Humanoid"),
+        character and character:FindFirstChild("HumanoidRootPart")
+end
+
+function Game:remote()
+    local remotes = self.rs:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("CommF_")
+    return remote and remote:IsA("RemoteFunction") and remote or nil
+end
+
+function Game:boat(captainId)
+    local boats = workspace:FindFirstChild("Boats")
+    local captain = self.players:GetPlayerByUserId(captainId)
+    if not boats or not captain then return nil end
+    for _, boat in ipairs(boats:GetChildren()) do
+        local owner = boat:FindFirstChild("Owner")
+        local owned = owner and (owner.Value == captain or tostring(owner.Value) == captain.Name
+            or tostring(owner.Value) == tostring(captainId))
+        if owned and boat.Name == "Beast Hunter" and not boat:GetAttribute("Sunk") then
+            for _, seat in ipairs(boat:GetDescendants()) do
+                if seat:IsA("VehicleSeat") and not Game.weaponStation(seat, boat) and seat.Position.Y > -15 then
+                    return boat, seat
+                end
+            end
+        end
+    end
+end
+
+function Game:pollInventory()
+    if self.inventoryBusy or os.clock() - self.inventoryAt < 8 then return end
+    local remote = self:remote()
+    if not remote then return end
+    self.inventoryAt, self.inventoryBusy = os.clock(), true
+    task.spawn(function()
+        local ok, items = pcall(function() return remote:InvokeServer("getInventory") end)
+        if ok and type(items) == "table" then
+            local count, valid = 0, next(items) == nil
+            for _, item in pairs(items) do
+                if type(item) == "table" and type(item.Name) == "string" then
+                    valid = true
+                    if item.Name == "Leviathan Heart" and item.Type == "Material" then
+                        if type(item.Count) ~= "number" or item.Count < 0 then valid = false; break end
+                        count = item.Count
+                    end
+                end
+            end
+            if valid then
+                self.session.heartBaseline = self.session.heartBaseline or count
+                self.heartCount = count
+            end
+        end
+        self.inventoryBusy = false
+    end)
+end
+
+function Game:scan()
+    if os.clock() - self.scanAt < 1.5 then return end
+    self.scanAt, self.target = os.clock(), nil
+    if self.heart and not self.heart.Parent then self.heart = nil end
+    local beasts = workspace:FindFirstChild("SeaBeasts")
+    if beasts then
+        local main
+        for _, model in ipairs(beasts:GetChildren()) do
+            local humanoid = model:FindFirstChildOfClass("Humanoid")
+            local health = humanoid and humanoid.Health or numberValue(model, "Health")
+            if health and health > 0 and part(model) then
+                if model.Name == "Leviathan Segment" then self.target = model; break end
+                if model.Name == "Leviathan" then main = model end
+            end
+        end
+        self.target = self.target or main
+    end
+    local map = workspace:FindFirstChild("Map")
+    local origin = workspace:FindFirstChild("_WorldOrigin")
+    local locations = origin and origin:FindFirstChild("Locations")
+    self.dimension = map and (map:FindFirstChild("LeviathanGate") or map:FindFirstChild("FrozenDimension"))
+        or locations and locations:FindFirstChild("Frozen Dimension")
+    -- Candidate names only; absence under streaming is not proof of absence.
+    for _, root in ipairs({workspace, map or workspace, beasts or workspace, origin or workspace}) do
+        self.heart = root:FindFirstChild("Leviathan Heart") or root:FindFirstChild("LeviathanHeart")
+            or root:FindFirstChild("FrozenHeart") or root:FindFirstChild("Frozen Heart") or self.heart
+    end
+end
+
+function Game:towing(boat)
+    if not boat or not self.heart then return false end
+    for _, root in ipairs({boat, self.heart}) do
+        for _, object in ipairs(root:GetDescendants()) do
+            if (object:IsA("RopeConstraint") or object:IsA("RodConstraint")) and object.Enabled
+                and object.Active ~= false and object.Attachment0 and object.Attachment1 then
+                local a, b = object.Attachment0, object.Attachment1
+                if (a:IsDescendantOf(boat) and b:IsDescendantOf(self.heart))
+                    or (b:IsDescendantOf(boat) and a:IsDescendantOf(self.heart)) then return true end
+            end
+        end
+    end
+    return false
+end
+
+function Game:snapshot(roster)
+    local _, humanoid = self:character()
+    local ready, missing = true, nil
+    for index = 1, 5 do
+        local member = self.players:GetPlayerByUserId(roster[index])
+        if not member then ready, missing = false, self.core.roles[index]; break end
+    end
+    self:scan()
+    self:pollInventory()
+    local boat, seat = self:boat(roster[1])
+    local slot = self.core.validateRoster(roster, self.player.UserId)
+    if boat and slot and Game.seatedMember(self.player, boat, slot == 1) then self.boardedBoat = boat end
+    local towing = self:towing(boat)
+    if towing then self.towSeen, self.towLostAt = true, nil
+    elseif self.towSeen then self.towLostAt = self.towLostAt or os.clock() end
+    local receipt = self.core.receipt(self.session.ledger, "clue", self.player.UserId)
+    return {teamReady = ready, missing = missing, alive = humanoid and humanoid.Health > 0,
+        clue = receipt and receipt.state, boat = boat, seat = seat,
+        boardingRequired = boat ~= nil and self.boardedBoat ~= boat,
+        target = self.target and self.target.Parent and self.target,
+        heart = self.heart and self.heart.Parent and self.heart,
+        dimension = self.dimension and self.dimension.Parent and self.dimension,
+        towing = towing, towLost = self.towSeen and not towing,
+        recoveryPending = self.harpoonWork and (self.harpoonWork.shots or 0) > 0,
+        delivered = self.session.heartBaseline ~= nil
+            and self.heartCount ~= nil and self.heartCount > self.session.heartBaseline}
+end
+
+function Game:purchase(action, slot)
+    if not self.core.can(slot, action) then return "Tu plaza no tiene permiso." end
+    local remote = self:remote()
+    if not remote then return "No se encontro CommF_; usa Diagnostico." end
+    if self.core.receipt(self.session.ledger, action, self.player.UserId) then
+        return "Ya hay una solicitud registrada; no se repetira."
+    end
+    local data = self.player:FindFirstChild("Data")
+    local before = numberValue(data, action == "clue" and "Fragments" or "Beli")
+    if action == "clue" and (not before or before < 1500) then
+        return "Se requieren al menos 1500 fragmentos observables para solicitar una pista."
+    end
+    if not self.core.claim(self.session.ledger, action, self.player.UserId) then return "Solicitud ya iniciada." end
+    local ledger, id = self.session.ledger, self.player.UserId
+    local stored, persistent = pcall(function() return self.session.persistIntent(action, id) end)
+    if not stored or not persistent then
+        self.core.settle(ledger, action, id, "unknown", "No se pudo conservar el limite de compra; solicitud bloqueada.")
+        return "Compra bloqueada: no se pudo conservar el limite entre ejecuciones."
+    end
+    -- The claim survives pause, close and reexecution in the same shared environment.
+    task.spawn(function()
+        local ok, response = pcall(function()
+            if action == "clue" then return remote:InvokeServer("InfoLeviathan", "2") end
+            return remote:InvokeServer("BuyBoat", "Beast Hunter")
+        end)
+        local state, detail = "unknown", "Sin confirmacion. No se repetira."
+        if ok then
+            detail = "Respuesta: " .. (type(response) == "table" and "tabla (revisar)" or tostring(response))
+            for _ = 1, 12 do
+                task.wait(0.25)
+                if action == "clue" then
+                    local after = numberValue(self.player:FindFirstChild("Data"), "Fragments")
+                    if after and before - after == 1500 then
+                        state, detail = "observed", "Se observo un gasto de 1500 fragmentos. " .. detail
+                        break
+                    end
+                elseif self:boat(id) then
+                    state, detail = "observed", "Beast Hunter propio observado. " .. detail
+                    break
+                end
+            end
+        end
+        self.core.settle(ledger, action, id, state, detail)
+    end)
+    task.delay(15, function()
+        local receipt = self.core.receipt(ledger, action, id)
+        if receipt and receipt.state == "pending" then
+            self.core.settle(ledger, action, id, "unknown", "Tiempo agotado; el pago puede haberse aplicado. Sin reintento.")
+        end
+    end)
+    return "Solicitud enviada una vez. Esperando evidencia del resultado."
+end
+
+function Game:stop()
+    if self.movement then self.movement:Cancel(); self.movement = nil end
+    if self.drivenSeat and self.drivenSeat.Parent then
+        self.drivenSeat.ThrottleFloat, self.drivenSeat.SteerFloat = 0, 0
+    end
+    self.drivenSeat, self.progress, self.moveGoal = nil, nil, nil
+    for key in pairs(self.keys) do
+        if self.input then pcall(function() self.input:SendKeyEvent(false, key, false, game) end) end
+    end
+    self.keys = {}
+    if self.savedCamera and workspace.CurrentCamera == self.savedCamera.camera then
+        self.savedCamera.camera.CFrame = self.savedCamera.cframe
+    end
+    self.savedCamera = nil
+end
+
+function Game:moveTo(position)
+    local _, humanoid, root = self:character()
+    if not root or not humanoid or humanoid.Health <= 0 then return false, "Personaje no disponible." end
+    local distance = (root.Position - position).Magnitude
+    if distance < 7 then
+        if self.movement then self.movement:Cancel(); self.movement = nil end
+        return true
+    end
+    if humanoid.Sit then humanoid.Sit = false; return false, "Dejando el asiento." end
+    if not self.moveGoal or (self.moveGoal - position).Magnitude > 12 or self.moveRoot ~= root then
+        if self.movement then self.movement:Cancel() end
+        self.moveGoal, self.moveRoot, self.moveAt = position, root, os.clock()
+        self.movement = self.tweenService:Create(root, TweenInfo.new(math.max(distance / 120, 0.1), Enum.EasingStyle.Linear),
+            {CFrame = CFrame.new(position) * root.CFrame.Rotation})
+        self.movement:Play()
+    elseif os.clock() - self.moveAt > math.max(distance / 120 + 10, 25) then
+        self:stop()
+        return false, "Movimiento no confirmado; el servidor puede estar corrigiendolo."
+    end
+    return false, "Acercandose al destino (movimiento experimental)."
+end
+
+function Game:npc(name)
+    local npcs = workspace:FindFirstChild("NPCs")
+    return npcs and npcs:FindFirstChild(name)
+end
+
+function Game:nearNpc(name)
+    local target = part(self:npc(name))
+    if not target then return false, "NPC " .. name .. " no observado. Acercate para cargarlo." end
+    return self:moveTo(target.Position + target.CFrame.LookVector * 5)
+end
+
+function Game:board(boat, pilot, slot)
+    if not boat then return false, "Esperando Beast Hunter del capitan." end
+    local _, humanoid = self:character()
+    if not humanoid then return false, "Esperando personaje." end
+    if Game.seatedMember(self.player, boat, pilot) then return true end
+    if humanoid.SeatPart and humanoid.SeatPart:IsDescendantOf(boat) then
+        humanoid.Sit = false
+    end
+    local candidates = {}
+    for _, seat in ipairs(boat:GetDescendants()) do
+        if not Game.weaponStation(seat, boat)
+            and ((pilot and seat:IsA("VehicleSeat")) or (not pilot and seat:IsA("Seat"))) then
+            if not seat.Occupant or seat.Occupant == humanoid then table.insert(candidates, seat) end
+        end
+    end
+    if #candidates == 0 then return false, "No se observa un asiento libre para tu plaza." end
+    local seat = candidates[1 + ((slot - 1) % #candidates)]
+    local ready, reason = self:moveTo(seat.Position + Vector3.new(0, 2, 0))
+    if ready then seat:Sit(humanoid) end
+    return false, reason or "Sentandose en el barco."
+end
+
+function Game:sail(seat, destination)
+    if self.sailBlocked then return false, self.sailBlocked, true end
+    local _, humanoid = self:character()
+    if not seat or not humanoid or humanoid.SeatPart ~= seat then return false, "El capitan debe ocupar el timon." end
+    local delta = Vector3.new(destination.X - seat.Position.X, 0, destination.Z - seat.Position.Z)
+    if delta.Magnitude < 45 then self:stop(); return true end
+    self.drivenSeat = seat
+    local direction = delta.Unit
+    local steer = math.clamp(seat.CFrame.RightVector:Dot(direction) * 2.5, -1, 1)
+    if seat.CFrame.LookVector:Dot(direction) < -0.8 then steer = 1 end
+    seat.SteerFloat, seat.ThrottleFloat = steer, math.abs(steer) > 0.7 and 0.4 or 1
+    if not self.progress or (self.progress.position - seat.Position).Magnitude > 15 then
+        self.progress = {position = seat.Position, at = os.clock()}
+    elseif os.clock() - self.progress.at > 15 then
+        self.sailBlocked = "El barco no avanza: control no compatible o recorrido bloqueado."
+        self:stop()
+        return false, self.sailBlocked, true
+    end
+    return false, "Control de timon experimental; distancia " .. math.floor(delta.Magnitude)
+end
+
+function Game:fight(target, weapon, skills)
+    local _, humanoid, root = self:character()
+    local targetPart = part(target)
+    if not targetPart or not root or not humanoid then return "Objetivo no disponible." end
+    if not weapon or weapon == "" then return "Selecciona un arma o fruta en el panel." end
+    local tool = self.player.Backpack:FindFirstChild(weapon) or self.player.Character:FindFirstChild(weapon)
+    if not tool or not tool:IsA("Tool") then return "Arma seleccionada no disponible: " .. weapon end
+    local ready, reason = self:moveTo(targetPart.Position + Vector3.new(0, 35, 25))
+    if not ready and (root.Position - targetPart.Position).Magnitude > 110 then return reason end
+    if tool.Parent ~= self.player.Character then humanoid:EquipTool(tool); return "Equipando " .. weapon end
+    if os.clock() - self.combatAt < 1.2 then return "Esperando intervalo de habilidad." end
+    if self.inputError then return self.inputError end
+    local ok, input = pcall(function() return game:GetService("VirtualInputManager") end)
+    if not ok then self.inputError = "Este ejecutor no permite entrada virtual."; return self.inputError end
+    self.input = input
+    local keys = {}
+    for key in string.gmatch(string.upper(skills or "Z,X,C"), "[ZXCVF]") do table.insert(keys, key) end
+    if #keys == 0 then return "Configura habilidades Z, X, C, V o F." end
+    self.skillIndex = 1 + ((self.skillIndex or 0) % #keys)
+    local key = Enum.KeyCode[keys[self.skillIndex]]
+    self.combatAt = os.clock()
+    local camera = workspace.CurrentCamera
+    if camera then
+        self.savedCamera = self.savedCamera or {camera = camera, cframe = camera.CFrame}
+        camera.CFrame = CFrame.lookAt(camera.CFrame.Position, targetPart.Position)
+    end
+    local pressed, err = pcall(function() input:SendKeyEvent(true, key, false, game) end)
+    if not pressed then self.inputError = "Entrada virtual rechazada: " .. tostring(err):sub(1, 100); return self.inputError end
+    self.keys[key] = true
+    task.delay(0.12, function()
+        pcall(function() input:SendKeyEvent(false, key, false, game) end)
+        self.keys[key] = nil
+    end)
+    return "Enviando " .. keys[self.skillIndex] .. " con " .. weapon .. "; verificar dano en juego."
+end
+
+function Game:diagnostic(roster)
+    local lines = {"NXZkller Farm 0.3 / diagnostico sin compras",
+        "PlaceId=" .. tostring(game.PlaceId), "CommF_=" .. tostring(self:remote() ~= nil),
+        "Entorno compartido=" .. tostring(self.session.shared), "Inventario=" .. tostring(self.heartCount),
+        "Spy=" .. tostring(self:npc("Spy") ~= nil)}
+    local boat = roster[1] and self:boat(roster[1])
+    if boat then
+        table.insert(lines, "Barco=" .. boat:GetFullName())
+        local limit = 0
+        for _, obj in ipairs(boat:GetDescendants()) do
+            if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("ProximityPrompt")
+                or obj:IsA("RopeConstraint") or obj.Name:lower():find("harpoon", 1, true) then
+                table.insert(lines, obj.ClassName .. " " .. obj:GetFullName())
+                limit = limit + 1
+                if limit >= 40 then break end
+            end
+        end
+    else table.insert(lines, "Barco propio del capitan no observado.") end
+    local receipt = self.core.receipt(self.session.ledger, "clue", self.player.UserId)
+    table.insert(lines, "Pista=" .. (receipt and (receipt.state .. ": " .. receipt.detail) or "sin solicitar"))
+    return table.concat(lines, "\n")
+end
+
+return Game
+
+end)()
+
+local UI = (function()
+local UI = {}
+local function create(class, properties, parent)
+    local object = Instance.new(class)
+    for key, value in pairs(properties) do object[key] = value end
+    object.Parent = parent
+    return object
+end
+
+function UI.new(core, player, config, callbacks)
+    local self = {}
+    local c = {bg = Color3.fromRGB(18, 18, 22), surface = Color3.fromRGB(27, 27, 33),
+        raised = Color3.fromRGB(35, 35, 42), border = Color3.fromRGB(49, 49, 58),
+        text = Color3.fromRGB(246, 246, 249), muted = Color3.fromRGB(168, 168, 181),
+        red = Color3.fromRGB(194, 40, 55), redText = Color3.fromRGB(244, 110, 122), tint = Color3.fromRGB(47, 27, 34)}
+    local function round(object, radius) create("UICorner", {CornerRadius = UDim.new(0, radius or 10)}, object) end
+    local function stroke(object, color)
+        return create("UIStroke", {Color = color or c.border, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, object)
+    end
+    local function label(parent, text, size, color, extra)
+        local properties = {Text = text, TextSize = size or 14, Font = Enum.Font.Gotham,
+            TextColor3 = color or c.text, BackgroundTransparency = 1, RichText = false,
+            TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true, Size = UDim2.new(1, 0, 0, 24)}
+        for key, value in pairs(extra or {}) do properties[key] = value end
+        return create("TextLabel", properties, parent)
+    end
+    local function button(parent, text, properties)
+        local values = {Text = text, TextSize = 13, Font = Enum.Font.GothamBold,
+            TextColor3 = c.text, BackgroundColor3 = c.raised, BorderSizePixel = 0, AutoButtonColor = true}
+        for key, value in pairs(properties or {}) do values[key] = value end
+        local object = create("TextButton", values, parent); round(object, 8); return object
+    end
+    local gui = create("ScreenGui", {Name = "LeviathanCrewUI", ResetOnSpawn = false,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, player:WaitForChild("PlayerGui"))
+    local panel = create("Frame", {Name = "NXZWindow", AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5), BackgroundColor3 = c.bg, BorderSizePixel = 0}, gui)
+    round(panel, 14); stroke(panel)
+    local header = create("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 64)}, panel)
+    local monogram = label(header, "NX", 15, c.text, {Position = UDim2.fromOffset(16, 16),
+        Size = UDim2.fromOffset(34, 34), BackgroundTransparency = 0, BackgroundColor3 = c.red,
+        Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center})
+    round(monogram, 10)
+    local brandLabel = label(header, "NXZkller Farm", 18, c.text, {Position = UDim2.fromOffset(62, 13),
+        Size = UDim2.new(1, -170, 0, 25), Font = Enum.Font.GothamBold,
+        TextWrapped = false, TextTruncate = Enum.TextTruncate.AtEnd})
+    label(header, "LEVIATHAN  /  THIRD SEA", 10, c.muted,
+        {Position = UDim2.fromOffset(63, 37), Size = UDim2.new(1, -158, 0, 15)})
+    local minimize = button(header, "-", {Position = UDim2.new(1, -104, 0, 10), Size = UDim2.fromOffset(44, 44)})
+    local close = button(header, "x", {Position = UDim2.new(1, -54, 0, 10), Size = UDim2.fromOffset(44, 44),
+        TextColor3 = c.muted, BackgroundTransparency = 1})
+    close.Activated:Connect(callbacks.close)
+
+    local navigation = create("Frame", {Position = UDim2.fromOffset(16, 70), Size = UDim2.new(1, -32, 0, 44),
+        BackgroundColor3 = c.surface, BorderSizePixel = 0}, panel)
+    round(navigation, 9)
+    create("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4),
+        SortOrder = Enum.SortOrder.LayoutOrder}, navigation)
+    local content = create("Frame", {Position = UDim2.fromOffset(16, 130), Size = UDim2.new(1, -32, 1, -212),
+        BackgroundTransparency = 1}, panel)
+    local pages, tabs = {}, {}
+    for index, name in ipairs({"Farm", "Team", "Settings"}) do
+        tabs[index] = button(navigation, name, {Size = UDim2.new(1 / 3, -3, 1, 0), LayoutOrder = index,
+            BackgroundTransparency = 1, TextColor3 = c.muted})
+        pages[index] = create("ScrollingFrame", {Name = name, Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+            ScrollBarImageColor3 = c.border, CanvasSize = UDim2.new(),
+            AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = index == 1}, content)
+        create("UIListLayout", {Padding = UDim.new(0, 12), SortOrder = Enum.SortOrder.LayoutOrder}, pages[index])
+        create("UIPadding", {PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 8)}, pages[index])
+    end
+    local order = 0
+    local function card(parent, height, color)
+        order = order + 1
+        local frame = create("Frame", {Size = UDim2.new(1, 0, 0, height), BackgroundColor3 = color or c.surface,
+            BorderSizePixel = 0, LayoutOrder = order}, parent)
+        round(frame, 10); return frame
+    end
+    local hero = card(pages[1], 188)
+    label(hero, "ESTADO ACTUAL", 10, c.muted, {Position = UDim2.fromOffset(16, 14), Size = UDim2.new(1, -108, 0, 18)})
+    local clock = label(hero, "00:00", 12, c.muted, {AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -16, 0, 14), Size = UDim2.fromOffset(70, 18), TextXAlignment = Enum.TextXAlignment.Right})
+    local phaseLabel = label(hero, "Detenido", 21, c.text, {Position = UDim2.fromOffset(16, 37),
+        Size = UDim2.new(1, -32, 0, 48), Font = Enum.Font.GothamBold})
+    local reason = label(hero, "Selecciona tu equipo para comenzar.", 13, c.muted,
+        {Position = UDim2.fromOffset(16, 91), Size = UDim2.new(1, -32, 0, 58), TextYAlignment = Enum.TextYAlignment.Top})
+    create("Frame", {Position = UDim2.new(0, 16, 1, -32), Size = UDim2.new(1, -32, 0, 1),
+        BackgroundColor3 = c.border, BorderSizePixel = 0}, hero)
+    local roleLabel = label(hero, "Rol sin asignar", 12, c.text,
+        {Position = UDim2.new(0, 16, 1, -27), Size = UDim2.new(1, -32, 0, 22),
+            TextWrapped = false, TextTruncate = Enum.TextTruncate.AtEnd})
+    local progress = card(pages[1], 42, c.bg)
+    local steps = {}
+    for index, title in ipairs({"NAVEGAR", "COMBATIR", "CORAZON", "TIKI"}) do
+        local step = create("Frame", {Position = UDim2.new((index - 1) / 4, 0, 0, 0),
+            Size = UDim2.new(0.25, -6, 1, 0), BackgroundTransparency = 1}, progress)
+        steps[index] = {text = label(step, title, 9, c.muted, {Size = UDim2.new(1, 0, 0, 24),
+            TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold}),
+            line = create("Frame", {Position = UDim2.fromOffset(0, 31), Size = UDim2.new(1, 0, 0, 2),
+                BackgroundColor3 = c.border, BorderSizePixel = 0}, step)}
+    end
+    local clueCard = card(pages[1], 56)
+    label(clueCard, "PISTA AUTOMATICA", 10, c.muted, {Position = UDim2.fromOffset(14, 8), Size = UDim2.new(0.6, 0, 0, 16)})
+    label(clueCard, "Una por cuenta · obligatoria", 12, c.text, {Position = UDim2.fromOffset(14, 28), Size = UDim2.new(1, -28, 0, 18)})
+    local clueState = label(clueCard, "PENDIENTE", 9, c.muted, {Position = UDim2.new(0.6, -10, 0, 8),
+        Size = UDim2.new(0.4, -4, 0, 16), TextXAlignment = Enum.TextXAlignment.Right, Font = Enum.Font.GothamBold})
+    local boarding = card(pages[1], 56)
+    label(boarding, "EMBARQUE AUTOMATICO", 10, c.muted, {Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -28, 0, 16)})
+    label(boarding, "Capitan al timon · tripulantes a bordo", 12, c.text,
+        {Position = UDim2.fromOffset(14, 28), Size = UDim2.new(1, -28, 0, 18)})
+
+    local teamTitle = card(pages[2], 44, c.bg)
+    label(teamTitle, "Tu tripulacion", 18, c.text, {Font = Enum.Font.GothamBold})
+    label(teamTitle, "Elige capitan y acompanantes.", 12, c.muted, {Position = UDim2.fromOffset(0, 25), Size = UDim2.new(1, 0, 0, 18)})
+    local rosterRows = {}
+    local picker = create("Frame", {Visible = false, Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = c.bg, BorderSizePixel = 0, ZIndex = 10}, content)
+    local pickerTitle = label(picker, "Elegir jugador", 16, c.text,
+        {Size = UDim2.new(1, -44, 0, 32), Font = Enum.Font.GothamBold, ZIndex = 11})
+    local cancelPicker = button(picker, "x", {Position = UDim2.new(1, -44, 0, 0), Size = UDim2.fromOffset(44, 44), ZIndex = 11})
+    cancelPicker.Activated:Connect(function() picker.Visible = false end)
+    local playerList = create("ScrollingFrame", {Position = UDim2.fromOffset(0, 52), Size = UDim2.new(1, 0, 1, -52),
+        BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+        AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), ZIndex = 11}, picker)
+    create("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, playerList)
+    local function pick(index)
+        if not callbacks.editable() then return end
+        for _, object in ipairs(playerList:GetChildren()) do if object:IsA("GuiObject") then object:Destroy() end end
+        pickerTitle.Text = "Asignar " .. core.roles[index]
+        local function choice(text, id, position)
+            local item = button(playerList, text, {Size = UDim2.new(1, -6, 0, 48), LayoutOrder = position, ZIndex = 12})
+            if id and config.roster[index] == id then item.BackgroundColor3 = c.tint; stroke(item, c.red) end
+            item.Activated:Connect(function()
+                if callbacks.editable() then config.roster[index] = id end
+                picker.Visible = false
+            end)
+        end
+        choice("Quitar asignacion", nil, 0)
+        local members = game:GetService("Players"):GetPlayers()
+        table.sort(members, function(a, b) return a.Name:lower() < b.Name:lower() end)
+        for position, member in ipairs(members) do choice(member.DisplayName .. "  @" .. member.Name, member.UserId, position) end
+        playerList.CanvasPosition = Vector2.new(0, 0)
+        picker.Visible = true
+    end
+    for index = 1, 5 do
+        local slot = index
+        order = order + 1
+        local row = button(pages[2], "", {Size = UDim2.new(1, 0, 0, 60), LayoutOrder = order, BackgroundColor3 = c.surface})
+        local badge = label(row, index == 1 and "C" or tostring(index - 1), 14, c.text, {
+            Position = UDim2.fromOffset(12, 12), Size = UDim2.fromOffset(36, 36), BackgroundTransparency = 0,
+            BackgroundColor3 = c.raised, TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold})
+        round(badge, 9)
+        label(row, core.roles[index], 11, c.muted, {Position = UDim2.fromOffset(60, 8), Size = UDim2.new(1, -100, 0, 18)})
+        local name = label(row, "Seleccionar jugador", 13, c.text, {Position = UDim2.fromOffset(60, 28),
+            Size = UDim2.new(1, -100, 0, 22), TextWrapped = false, TextTruncate = Enum.TextTruncate.AtEnd})
+        label(row, "+", 18, c.muted, {Position = UDim2.new(1, -30, 0, 17), Size = UDim2.fromOffset(20, 24)})
+        rosterRows[index] = {row = row, name = name, badge = badge}
+        row.Activated:Connect(function() pick(slot) end)
+    end
+
+    local toggles = {}
+    for _, option in ipairs({{"autoBoat", "Comprar barco", "El capitan solicita el Beast Hunter"},
+        {"autoSail", "Navegacion", "Buscar el evento en mar abierto"},
+        {"autoFight", "Combate", "Usar las habilidades seleccionadas"},
+        {"autoEnter", "Frozen Watcher", "Solicitar la entrada automaticamente"},
+        {"autoRecover", "Recoger corazon", "Operar el arpon al terminar el combate"},
+        {"autoReturn", "Regreso a Tiki", "Volver cuando se confirme el enganche"}}) do
+        local key = option[1]
+        order = order + 1
+        local row = button(pages[3], "", {Size = UDim2.new(1, 0, 0, 60), LayoutOrder = order, BackgroundColor3 = c.surface})
+        label(row, option[2], 13, c.text, {Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -82, 0, 20), Font = Enum.Font.GothamBold})
+        label(row, option[3], 11, c.muted, {Position = UDim2.fromOffset(14, 31), Size = UDim2.new(1, -82, 0, 22)})
+        local track = create("Frame", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+            Size = UDim2.fromOffset(38, 22), BackgroundColor3 = c.border, BorderSizePixel = 0}, row); round(track, 11)
+        local knob = create("Frame", {Position = UDim2.fromOffset(2, 2), Size = UDim2.fromOffset(18, 18),
+            BackgroundColor3 = c.text, BorderSizePixel = 0}, track); round(knob, 9)
+        toggles[key] = {track = track, knob = knob}
+        row.Activated:Connect(function() if callbacks.editable() then config[key] = not config[key] end end)
+    end
+    local function settingButton(text, fn)
+        order = order + 1
+        local object = button(pages[3], text, {Size = UDim2.new(1, 0, 0, 44), LayoutOrder = order})
+        object.Activated:Connect(fn); return object
+    end
+    local weapon = settingButton("Arma / fruta: seleccionar", function()
+        if not callbacks.editable() then return end
+        local tools, seen = {}, {}
+        for _, root in ipairs({player.Backpack, player.Character or player.Backpack}) do
+            for _, item in ipairs(root:GetChildren()) do
+                if item:IsA("Tool") and not seen[item.Name] then seen[item.Name] = true; tools[#tools + 1] = item.Name end
+            end
+        end
+        table.sort(tools)
+        local index = table.find(tools, config.weapon) or 0
+        config.weapon = tools[index % math.max(#tools, 1) + 1] or ""
+    end)
+    order = order + 1
+    local skills = create("TextBox", {Text = config.skills, PlaceholderText = "Habilidades: Z,X,C,V,F", ClearTextOnFocus = false,
+        PlaceholderColor3 = c.muted, TextColor3 = c.text, TextSize = 13, Font = Enum.Font.Gotham,
+        BackgroundColor3 = c.surface, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 44), LayoutOrder = order}, pages[3])
+    round(skills, 8); stroke(skills)
+    skills.FocusLost:Connect(function()
+        if callbacks.editable() then config.skills = skills.Text:sub(1, 30) else skills.Text = config.skills end
+    end)
+    settingButton("Actualizar punto de Tiki y rumbo", callbacks.home)
+    local report
+    settingButton("Abrir diagnostico", function() report.Text = callbacks.diagnostic(); report.Visible = true end)
+    order = order + 1
+    report = create("TextBox", {Text = "", MultiLine = true, ClearTextOnFocus = false, TextEditable = false,
+        TextColor3 = c.muted, TextSize = 12, Font = Enum.Font.Code, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+        BackgroundColor3 = c.surface, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 220), LayoutOrder = order, Visible = false}, pages[3])
+    round(report, 8)
+    local footer = create("Frame", {Position = UDim2.new(0, 16, 1, -66), Size = UDim2.new(1, -32, 0, 46), BackgroundTransparency = 1}, panel)
+    create("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, footer)
+    local start = button(footer, "INICIAR", {Size = UDim2.new(0.5, -8, 1, 0), BackgroundColor3 = c.red, LayoutOrder = 1})
+    local pause = button(footer, "Pausar", {Size = UDim2.new(0.25, -4, 1, 0), LayoutOrder = 2})
+    local stop = button(footer, "Detener", {Size = UDim2.new(0.25, -4, 1, 0), LayoutOrder = 3, BackgroundTransparency = 1, TextColor3 = c.muted})
+    stroke(stop)
+    start.Activated:Connect(callbacks.start); pause.Activated:Connect(callbacks.pause); stop.Activated:Connect(callbacks.stop)
+    local collapsed = false
+    local function resize()
+        local camera = workspace.CurrentCamera
+        local viewport = camera and camera.ViewportSize or Vector2.new(800, 600)
+        brandLabel.TextSize = viewport.X < 420 and 16 or 18
+        panel.Size = UDim2.fromOffset(math.max(264, math.min(520, viewport.X - 24)),
+            collapsed and 64 or math.max(220, math.min(620, viewport.Y - 48)))
+    end
+    local function showPage(index)
+        for key, page in ipairs(pages) do
+            page.Visible = key == index
+            tabs[key].BackgroundTransparency = key == index and 0 or 1
+            tabs[key].TextColor3 = key == index and c.text or c.muted
+        end
+        picker.Visible = false
+    end
+    for index, tab in ipairs(tabs) do local selected = index; tab.Activated:Connect(function() showPage(selected) end) end
+    minimize.Activated:Connect(function()
+        collapsed = not collapsed; navigation.Visible = not collapsed; content.Visible = not collapsed; footer.Visible = not collapsed
+        minimize.Text = collapsed and "+" or "-"; resize()
+    end)
+    function self:update(phase, message, receipt, runtime)
+        if not gui.Parent then return end
+        runtime = runtime or {}
+        phaseLabel.Text, reason.Text = phase, message
+        local elapsed = runtime.elapsed or 0
+        clock.Text = string.format("%02d:%02d", math.floor(elapsed / 60), elapsed % 60)
+        local slot = core.validateRoster(config.roster, player.UserId)
+        roleLabel.Text = slot and (core.roles[slot] .. "  /  @" .. player.Name) or "Rol sin asignar"
+        clueState.Text = not receipt and "PENDIENTE" or receipt.state == "observed" and "REGISTRADA"
+            or receipt.state == "pending" and "EN PROCESO" or "POR REVISAR"
+        clueState.TextColor3 = receipt and receipt.state == "unknown" and c.redText or c.muted
+        local lower, active = phase:lower(), 0
+        if lower:find("tiki", 1, true) then active = 4
+        elseif lower:find("corazon", 1, true) or lower:find("arpon", 1, true) then active = 3
+        elseif lower:find("atacando", 1, true) then active = 2
+        elseif lower:find("navegando", 1, true) or lower:find("entrada", 1, true) then active = 1 end
+        for index, step in ipairs(steps) do
+            step.line.BackgroundColor3 = index == active and c.red or c.border
+            step.text.TextColor3 = index == active and c.text or c.muted
+        end
+        for index, row in ipairs(rosterRows) do
+            local member = config.roster[index] and game:GetService("Players"):GetPlayerByUserId(config.roster[index])
+            row.name.Text = member and ("@" .. member.Name) or config.roster[index] and "Desconectado" or "Seleccionar jugador"
+            local localAccount = config.roster[index] == player.UserId
+            row.row.BackgroundColor3, row.badge.BackgroundColor3 = localAccount and c.tint or c.surface, localAccount and c.red or c.raised
+        end
+        for key, toggle in pairs(toggles) do
+            toggle.track.BackgroundColor3 = config[key] and c.red or c.border
+            toggle.knob.Position = UDim2.fromOffset(config[key] and 18 or 2, 2)
+        end
+        weapon.Text = "Arma / fruta: " .. (config.weapon ~= "" and config.weapon or "seleccionar")
+        start.Text = runtime.running and "EN CURSO" or "INICIAR"
+        start.BackgroundColor3 = runtime.running and c.raised or c.red
+        pause.Text = runtime.paused and "Seguir" or "Pausar"
+        resize()
+    end
+    function self:destroy() gui:Destroy() end
+    function self:suppressClick(duration)
+        gui.Enabled = false; self.showAfter = os.clock() + duration
+        task.delay(duration, function() if gui.Parent and os.clock() >= self.showAfter then gui.Enabled = true end end)
+    end
+    showPage(1); resize()
+    return self
+end
+return UI
+
+end)()
+
+local installExpedition = (function()
+-- Extends the adapter. Harpoon discovery uses observed object classes/names;
+-- it never guesses or invokes a harpoon RemoteEvent/RemoteFunction.
+return function(Game, Recovery)
+local part = Game.part
+local function normalized(name) return name:lower():gsub("[^a-z0-9]", "") end
+
+function Game:requestGate(gate, slot)
+    if slot ~= 1 then return "Esperando al Capitan para abrir la entrada." end
+    if not gate or not gate.Parent then return "Puerta no observable." end
+    local record = self.gateRequest
+    if record and record.gate == gate and record.state ~= "cancelled" then
+        return record.state == "unknown" and "Entrada sin confirmar; consulta Diagnostico."
+            or "Solicitud de entrada enviada; esperando al Leviathan."
+    end
+    local remote = self:remote()
+    if not remote then return "CommF_ no disponible." end
+    local generation = self.generation or 0
+    record = {gate = gate, state = "pending", at = os.clock()}
+    self.gateRequest = record
+    task.spawn(function()
+        if not self.session.alive or not self.session.active or (self.generation or 0) ~= generation or not gate.Parent then
+            record.state = "cancelled"; return
+        end
+        local ok, result = pcall(function() return remote:InvokeServer("OpenLeviathanGate") end)
+        record.detail = ok and tostring(result):sub(1, 160) or "Error al solicitar entrada."
+        if record.state == "unknown" or not self.session.active or (self.generation or 0) ~= generation then
+            record.state = "unknown"; return
+        end
+        record.state = ok and "waiting" or "unknown"
+    end)
+    task.delay(20, function()
+        if record.state == "pending" or record.state == "waiting" then record.state = "unknown" end
+    end)
+    return "Solicitando entrada con Frozen Watcher."
+end
+
+function Game:harpoonStation(boat)
+    if not boat then return nil end
+    local roots = {}
+    for _, object in ipairs(boat:GetDescendants()) do
+        local name = normalized(object.Name)
+        if (object:IsA("Model") or object:IsA("Folder"))
+            and (name == "harpoon" or name == "harpoonstation" or name == "harpooncannon") then
+            roots[#roots + 1] = object
+        end
+    end
+    local outer = {}
+    for _, object in ipairs(roots) do
+        local nested = false
+        for _, root in ipairs(roots) do if object ~= root and object:IsDescendantOf(root) then nested = true end end
+        if not nested then outer[#outer + 1] = object end
+    end
+    if #outer ~= 1 then return nil end
+    local station = {root = outer[1]}
+    for _, object in ipairs(station.root:GetDescendants()) do
+        local name = normalized(object.Name)
+        if object:IsA("Seat") or object:IsA("VehicleSeat") then station.seat = station.seat or object end
+        if object:IsA("ProximityPrompt") then station.prompt = station.prompt or object end
+        if object:IsA("ClickDetector") then station.click = station.click or object end
+        if object:IsA("Attachment") and (name == "muzzle" or name == "muzzleattachment") then
+            station.muzzle = object
+        elseif not station.muzzle and object:IsA("BasePart") and name == "barrel" then station.muzzle = object end
+    end
+    return station
+end
+
+function Game:operatesHarpoon(station)
+    local character, humanoid = self:character()
+    if not character or not humanoid then return false end
+    if station.seat and humanoid.SeatPart == station.seat then return true end
+    for _, object in ipairs(station.root:GetDescendants()) do
+        local name = normalized(object.Name)
+        if object:IsA("ObjectValue") and (name == "controller" or name == "occupant" or name == "user")
+            and (object.Value == self.player or object.Value == character or object.Value == humanoid) then return true end
+    end
+    local camera = workspace.CurrentCamera
+    return camera and camera.CameraSubject and camera.CameraSubject:IsDescendantOf(station.root) or false
+end
+
+function Game:autoEnter(snapshot, roster, slot)
+    if not snapshot.boat or not snapshot.seat then return "Esperando barco", "Se necesita el Beast Hunter original." end
+    if slot ~= 1 then
+        local ready, message = self:board(snapshot.boat, false, slot)
+        return "Esperando entrada", ready and "El Capitan se encarga de Frozen Watcher." or message
+    end
+    local nearby, message = self:crewAboard(roster, snapshot.boat)
+    if not nearby then self:stop(); return "Reuniendo equipo", message end
+    local gatePart = part(snapshot.dimension)
+    if not gatePart then return "Cargando Frozen Dimension", "No se observa una posicion de la entrada." end
+    if (gatePart.Position - snapshot.seat.Position).Magnitude > 250 then
+        local seated, why = self:board(snapshot.boat, true, slot)
+        if not seated then return "Acercando el barco a la entrada", why end
+        local delta = gatePart.Position - snapshot.seat.Position
+        self:sail(snapshot.seat, gatePart.Position - delta.Unit * 150)
+        return "Navegando a Frozen Watcher", "Los cuatro tripulantes permanecen junto al barco."
+    end
+    if self.drivenSeat then self:stop() end
+    local map = workspace:FindFirstChild("Map")
+    local gate = map and (map:FindFirstChild("LeviathanGate") or map:FindFirstChild("FrozenDimension"))
+    if not gate then return "Cargando la puerta", "La ubicacion es visible; esperando al objeto de la puerta." end
+    local watcher = self:npc("Frozen Watcher") or self:npc("FrozenWatcher")
+    local destination = part(watcher) or part(gate)
+    if not destination then return "Entrada no observable", "Abre Diagnostico.", true end
+    local ready, why = self:moveTo(destination.Position + Vector3.new(0, 3, 0))
+    if not ready then return "Acercandose a Frozen Watcher", why end
+    local message = self:requestGate(gate, slot)
+    if self.gateRequest and self.gateRequest.state == "unknown" then
+        return "Entrada sin confirmar", message .. " " .. (self.gateRequest.detail or ""), true
+    end
+    return "Abriendo entrada con Frozen Watcher", message
+end
+
+function Game:inputDevice()
+    if self.inputError then return nil end
+    if self.input then return self.input end
+    local ok, input = pcall(function() return game:GetService("VirtualInputManager") end)
+    if ok then self.input = input; return input end
+end
+
+function Game:pulseKey(name, duration)
+    if not self.session.active then return false, "Control pausado." end
+    local input = self:inputDevice()
+    if not input then return false, "Entrada virtual no disponible." end
+    local key = Enum.KeyCode[name]
+    local ok, err = pcall(function() input:SendKeyEvent(true, key, false, game) end)
+    if not ok then self.inputError = tostring(err):sub(1, 160); return false, self.inputError end
+    local pulse = {}
+    self.keys[key] = pulse
+    self.inputBusyUntil = os.clock() + duration + 0.15
+    task.delay(duration, function()
+        if self.keys[key] == pulse then
+            pcall(function() input:SendKeyEvent(false, key, false, game) end)
+            self.keys[key] = nil
+        end
+    end)
+    return true
+end
+
+function Game:clickWorld(position)
+    if not self.session.active then return false, "Control pausado." end
+    local input, camera = self:inputDevice(), workspace.CurrentCamera
+    if not input or not camera then return false, "Raton virtual o camara no disponibles." end
+    local screen, visible = camera:WorldToScreenPoint(position)
+    if not visible then return false, "Punto de interaccion fuera de pantalla." end
+    if self.suppressOwnUI then self.suppressOwnUI(0.2) end
+    self.mousePoint = {X = screen.X, Y = screen.Y}
+    local ok, err = pcall(function() input:SendMouseButtonEvent(screen.X, screen.Y, 0, true, game, 0) end)
+    if not ok then self.mousePoint = nil; self.inputError = tostring(err):sub(1, 160); return false, self.inputError end
+    local point = self.mousePoint
+    self.inputBusyUntil = os.clock() + 0.3
+    task.delay(0.08, function()
+        if self.mousePoint == point then
+            pcall(function() input:SendMouseButtonEvent(point.X, point.Y, 0, false, game, 0) end)
+            self.mousePoint = nil
+        end
+    end)
+    return true
+end
+
+function Game:acquireHarpoon(station, work)
+    local _, humanoid = self:character()
+    if not humanoid then return "Esperando personaje." end
+    local at = station.seat or (station.prompt and part(station.prompt.Parent))
+        or (station.click and part(station.click.Parent)) or part(station.root)
+    if not at then return "No se observa un punto de acceso al arpon.", true end
+    local ready, message = self:moveTo(at.Position + Vector3.new(0, 2, 0))
+    if not ready then return message end
+    humanoid:UnequipTools()
+    if work.acquireAt and os.clock() - work.acquireAt < 1 then return "Esperando acceso al arpon." end
+    work.acquireAt, work.acquireCount = os.clock(), (work.acquireCount or 0) + 1
+    if work.acquireCount > 8 then return "La estacion no confirma que controles el arpon; consulta Diagnostico.", true end
+    if station.seat then
+        if station.seat.Occupant and station.seat.Occupant ~= humanoid then return "La estacion del arpon esta ocupada." end
+        station.seat:Sit(humanoid)
+    elseif station.prompt and station.prompt.Enabled then
+        local pulse = {}
+        self.promptPulse = pulse
+        self.activePrompt = station.prompt
+        station.prompt:InputHoldBegin()
+        task.delay(math.max(station.prompt.HoldDuration, 0) + 0.05, function()
+            if self.promptPulse == pulse then
+                if station.prompt.Parent then pcall(function() station.prompt:InputHoldEnd() end) end
+                self.activePrompt, self.promptPulse = nil, nil
+            end
+        end)
+    elseif station.click then
+        local camera = workspace.CurrentCamera
+        if camera then
+            self.savedCamera = self.savedCamera or {camera = camera, cframe = camera.CFrame}
+            camera.CFrame = CFrame.lookAt(camera.CFrame.Position, at.Position)
+        end
+        local ok, why = self:clickWorld(at.Position)
+        if not ok then return why, true end
+    else return "No se observa Seat, ProximityPrompt o ClickDetector de acceso al arpon.", true end
+    return "Solicitando acceso a la estacion observada; esperando confirmacion."
+end
+
+function Game:aimHarpoon(work, quality)
+    local opposite = {W = "S", S = "W", A = "D", D = "A"}
+    if work.lastKey then
+        if quality < work.lastQuality - 0.00001 then
+            local key = opposite[work.lastKey]
+            work.lastKey, work.goodKey = nil, nil
+            return self:pulseKey(key, work.lastDuration)
+        end
+        if quality > work.lastQuality + 0.00001 then work.goodKey, work.noChange = work.lastKey, 0
+        else work.goodKey, work.noChange = nil, (work.noChange or 0) + 1 end
+    end
+    work.trials = (work.trials or 0) + 1
+    if work.trials > 48 or (work.noChange or 0) >= 8 then
+        return false, "El arpon no responde a WASD o no se reconoce su orientacion. Diagnostico necesario."
+    end
+    local keys = {"W", "D", "S", "A"}
+    work.keyIndex = 1 + ((work.keyIndex or 0) % #keys)
+    local key = work.goodKey or keys[work.keyIndex]
+    local duration = quality > 0.99 and 0.035 or 0.09
+    local ok, message = self:pulseKey(key, duration)
+    if ok then work.lastKey, work.lastQuality, work.lastDuration = key, quality, duration end
+    return ok, message
+end
+
+function Game:recoverHeart(snapshot, roster, slot)
+    local work = self.harpoonWork
+    if not work or (snapshot.heart and work.heart ~= snapshot.heart) then
+        work = {heart = snapshot.heart, shots = 0}; self.harpoonWork = work
+    end
+    local station = self:harpoonStation(snapshot.boat)
+    local _, humanoid = self:character()
+    local heartPart = part(snapshot.heart)
+    local muzzleFrame = station and station.muzzle and (station.muzzle:IsA("Attachment")
+        and station.muzzle.WorldCFrame or station.muzzle.CFrame)
+    local distance = heartPart and snapshot.seat and (heartPart.Position - snapshot.seat.Position).Magnitude
+    local delta = muzzleFrame and heartPart and (heartPart.Position - muzzleFrame.Position)
+    local quality = delta and delta.Magnitude > 0.1 and muzzleFrame.LookVector:Dot(delta.Unit) or nil
+    local action, message = Recovery.decide(work, {captain = slot == 1, boat = snapshot.boat ~= nil,
+        heart = heartPart ~= nil, station = station ~= nil, distance = distance, linked = snapshot.towing,
+        pilot = snapshot.seat and humanoid and humanoid.SeatPart == snapshot.seat,
+        operator = station and self:operatesHarpoon(station), muzzle = muzzleFrame ~= nil,
+        alignment = quality, input = self:inputDevice() ~= nil}, os.clock())
+    if action == "board-crew" or action == "board-pilot" then
+        local _, why = self:board(snapshot.boat, action == "board-pilot", slot)
+        return "Preparando recogida del corazon", why or message
+    elseif action == "approach" then
+        local toward = heartPart.Position - snapshot.seat.Position
+        self:sail(snapshot.seat, heartPart.Position - toward.Unit * 100)
+    elseif action == "acquire" then
+        if self.drivenSeat then self:stop() end
+        local why, blocked = self:acquireHarpoon(station, work)
+        return "Accediendo al arpon", why, blocked
+    elseif action == "aim" or action == "fire" then
+        if self.inputBusyUntil and os.clock() < self.inputBusyUntil then return "Apuntando el arpon", "Esperando respuesta de los controles." end
+        if action == "aim" then
+            if not quality then return "Arpon sin orientacion", "No se observa una direccion de disparo valida.", true end
+            local ok, why = self:aimHarpoon(work, quality)
+            if not ok then return "Arpon bloqueado", why, true end
+        else
+            local camera = workspace.CurrentCamera
+            if camera then
+                self.savedCamera = self.savedCamera or {camera = camera, cframe = camera.CFrame}
+                camera.CFrame = CFrame.lookAt(camera.CFrame.Position, heartPart.Position)
+            end
+            local ok, why = self:clickWorld(heartPart.Position)
+            if not ok then return "Disparo bloqueado", why, true end
+            work.shots, work.firedAt = work.shots + 1, os.clock()
+            work.lastKey, work.goodKey = nil, nil
+        end
+    elseif action == "wait-heart" then
+        work.missingAt = work.missingAt or os.clock()
+        if os.clock() - work.missingAt > 12 then return "Corazon no observable", message, true end
+    elseif action == "blocked" then return "Arpon no compatible", message, true end
+    return "Recogiendo el corazon / " .. action, message
+end
+
+local diagnostic = Game.diagnostic
+function Game:diagnostic(roster)
+    self:scan()
+    local base = diagnostic(self, roster)
+    local boat = roster[1] and self:boat(roster[1])
+    local station = self:harpoonStation(boat)
+    local function path(object) return object and object:GetFullName() or "no reconocido" end
+    local detail = {"Entrada=" .. path(self.dimension), "Corazon=" .. path(self.heart),
+        "Harpoon=" .. path(station and station.root), "AsientoHarpoon=" .. path(station and station.seat),
+        "Muzzle=" .. path(station and station.muzzle), "ControlLocalHarpoon=" .. tostring(station and self:operatesHarpoon(station) or false),
+        "EntradaSolicitada=" .. (self.gateRequest and self.gateRequest.state or "no"),
+        "RespuestaEntrada=" .. (self.gateRequest and self.gateRequest.detail or "sin respuesta"),
+        "Disparos=" .. tostring(self.harpoonWork and self.harpoonWork.shots or 0),
+        "ErrorEntradaVirtual=" .. tostring(self.inputError or "no observado"),
+        "EnlaceFisico=" .. tostring(boat and self:towing(boat) or false)}
+    return base .. "\n" .. table.concat(detail, "\n")
+end
+
+local stop = Game.stop
+function Game:stop()
+    self.generation = (self.generation or 0) + 1
+    if self.activePrompt and self.activePrompt.Parent then pcall(function() self.activePrompt:InputHoldEnd() end) end
+    self.activePrompt, self.promptPulse = nil, nil
+    if self.mousePoint and self.input then
+        local point = self.mousePoint
+        pcall(function() self.input:SendMouseButtonEvent(point.X, point.Y, 0, false, game, 0) end)
+    end
+    self.mousePoint, self.inputBusyUntil = nil, nil
+    if self.harpoonWork then self.harpoonWork.lastKey, self.harpoonWork.goodKey = nil, nil end
+    return stop(self)
+end
+
+return Game
+end
+
+end)()
+installExpedition(Game, Recovery)
+
+-- Bundled with Core, Game and UI by scripts/build.cjs.
+local player = game:GetService("Players").LocalPlayer
+assert(player, "Ejecuta este archivo desde un cliente de Roblox.")
+local env, shared = _G, false
+if type(getgenv) == "function" then
+    local ok, value = pcall(getgenv)
+    if ok and type(value) == "table" then env, shared = value, true end
+end
+local marker = player:FindFirstChild("_LeviathanCrewLedgerV1")
+if marker and not marker:IsA("Folder") then error("El marcador de sesion tiene un tipo inesperado.") end
+if not marker then marker = Instance.new("Folder"); marker.Name = "_LeviathanCrewLedgerV1"; marker.Parent = player end
+local signal = marker:FindFirstChild("StopControllers")
+if signal and not signal:IsA("BindableEvent") then error("El control de sesion tiene un tipo inesperado.") end
+if not signal then signal = Instance.new("BindableEvent"); signal.Name = "StopControllers"; signal.Parent = marker end
+signal:Fire()
+local prior = env.__LeviathanCrewV1
+local session = {ledger = prior and prior.ledger or {}, alive = true, active = false, shared = shared,
+    heartBaseline = prior and prior.heartBaseline}
+local config = prior and prior.config or {roster = {}, autoBoat = true,
+    autoSail = true, autoFight = true, autoReturn = true, weapon = "", skills = "Z,X,C"}
+config.autoClue = nil -- Legacy preference removed: the clue is mandatory.
+if config.autoEnter == nil then config.autoEnter = true end
+if config.autoRecover == nil then config.autoRecover = true end
+-- Publicly documented Third Sea dock reference, not a runtime-verified landmark.
+if not config.home then
+    config.home, config.homeSource = CFrame.new(-16927.451, 9.086, 433.864), "reference"
+end
+config.homeSource = config.homeSource or "local"
+config.heading = config.heading or Vector3.new(-1, 0, 0)
+session.config = config
+env.__LeviathanCrewV1 = session
+local function attr(action) return action .. "_" .. tostring(player.UserId) end
+for _, action in ipairs({"clue", "boat"}) do
+    local saved = marker:GetAttribute(attr(action))
+    if saved and not Core.receipt(session.ledger, action, player.UserId) then
+        Core.claim(session.ledger, action, player.UserId)
+        Core.settle(session.ledger, action, player.UserId, "unknown", "Solicitud de otra ejecucion registrada; sin repetir.")
+    end
+end
+session.persistIntent = function(action)
+    local key = attr(action)
+    if marker:GetAttribute(key) then return false end
+    marker:SetAttribute(key, true)
+    return marker:GetAttribute(key) == true
+end
+local adapter = Game.new(Core, session, player)
+local running, paused, startedAt, ui, connection = false, false, nil, nil, nil
+local phase, reason = "Detenido", "Selecciona tu equipo para comenzar."
+local function status(name, message) phase, reason = name, message or "" end
+local function stop()
+    running, paused = false, false
+    session.active = false
+    adapter:stop()
+    status("Detenido", "No se enviaran mas acciones. Las compras ya solicitadas no pueden cancelarse.")
+end
+local function close()
+    if not session.alive then return end
+    stop(); session.alive = false
+    if connection then connection:Disconnect() end
+    if ui then ui:destroy() end
+end
+connection = signal.Event:Connect(close)
+local callbacks = {stop = stop, close = close}
+callbacks.editable = function()
+    if running then status("Configuracion bloqueada", "Deten la expedicion antes de cambiar opciones."); return false end
+    return true
+end
+callbacks.start = function()
+    if running then return end
+    local slot, err = Core.validateRoster(config.roster, player.UserId)
+    if not slot then status("Revisar equipo", err); return end
+    if game.PlaceId ~= 7449423635 then status("Mar no compatible", "Esta version esta configurada para Third Sea."); return end
+    if not adapter:remote() then status("No compatible", "CommF_ no observado; abre Diagnostico."); return end
+    running, paused, startedAt = true, false, os.clock()
+    session.active = true
+    adapter.sailBlocked = nil
+    adapter.boardedBoat = nil
+    status("Comprobando requisitos", "Cada cuenta solicitara su propia pista una sola vez.")
+end
+callbacks.pause = function()
+    if not running then return end
+    paused = not paused
+    session.active = not paused
+    adapter:stop()
+    status(paused and "Pausado" or "Reanudando", "El registro de compras se conserva.")
+end
+callbacks.home = function()
+    if not callbacks.editable() then return end
+    local _, _, root = adapter:character()
+    local camera = workspace.CurrentCamera
+    if not root or not camera then status("Esperando personaje", "No se puede guardar el muelle."); return end
+    local look = camera.CFrame.LookVector
+    local heading = Vector3.new(look.X, 0, look.Z)
+    if heading.Magnitude < 0.1 then status("Rumbo no valido", "Mira horizontalmente hacia mar abierto."); return end
+    config.home, config.heading = root.CFrame, heading.Unit
+    config.homeSource = "local"
+    status("Tiki y rumbo guardados", "Se usara este punto como destino. Debe ser el muelle de Tiki.")
+end
+callbacks.diagnostic = function() return adapter:diagnostic(config.roster) end
+ui = UI.new(Core, player, config, callbacks)
+adapter.suppressOwnUI = function(duration) ui:suppressClick(duration) end
+
+local function step()
+    if not running or paused then return end
+    if adapter.sailBlocked then
+        local message = adapter.sailBlocked
+        stop(); status("Navegacion bloqueada", message .. " Revisa antes de volver a iniciar.")
+        return
+    end
+    local slot, err = Core.validateRoster(config.roster, player.UserId)
+    if not slot then adapter:stop(); status("Equipo no valido", err); return end
+    local snapshot = adapter:snapshot(config.roster)
+    local action = Core.nextAction(snapshot)
+    if action ~= adapter.lastAction then
+        adapter:stop()
+        adapter.lastAction = action
+    end
+    if action == "complete" then
+        stop(); status("Corazon obtenido", "Se observo un aumento del material Leviathan Heart en el inventario.")
+    elseif action == "wait-team" then
+        adapter:stop(); status("Esperando equipo", "Falta " .. tostring(snapshot.missing) .. " en este servidor.")
+    elseif action == "dead" then
+        stop(); status("Personaje muerto", "La muerte puede invalidar la recompensa. Revisa la expedicion antes de iniciar.")
+    elseif action == "clue" then
+        local ready, message = adapter:nearNpc("Spy")
+        if ready then message = adapter:purchase("clue", slot) end
+        status("Comprando una pista", message)
+    elseif action == "wait-clue" then
+        status("Esperando respuesta de pista", "Una solicitud en curso; no se enviara otra.")
+    elseif action == "review-clue" then
+        adapter:stop()
+        status("Pista sin confirmar", "La compra no se repetira. Revisa el recibo en Diagnostico antes de continuar.")
+    elseif action == "board" then
+        local seated, message = adapter:board(snapshot.boat, slot == 1, slot)
+        status(slot == 1 and "Ocupando el timon" or "Subiendo al barco", seated and "Embarque confirmado." or message)
+    elseif action == "boat" then
+        if slot ~= 1 then status("Esperando barco", "El Capitan debe comprar su Beast Hunter."); return end
+        if not config.autoBoat then status("Compra de barco desactivada", "Compra el Beast Hunter manualmente."); return end
+        if not config.home then status("Falta muelle de Tiki", "Deten y guarda Tiki mirando hacia mar abierto."); return end
+        local ready, message = adapter:moveTo(config.home.Position)
+        if ready then message = adapter:purchase("boat", slot) end
+        status("Comprando barco", message)
+    elseif action == "fight" then
+        if not config.autoFight then adapter:stop(); status("Leviathan detectado", "Combate automatico desactivado."); return end
+        status("Atacando al Leviathan", adapter:fight(snapshot.target, config.weapon, config.skills))
+    elseif action == "recover" then
+        if not config.autoRecover then adapter:stop(); status("Recogida desactivada", "Activa Recoger corazon al detener la expedicion."); return end
+        local name, message, blocked = adapter:recoverHeart(snapshot, config.roster, slot)
+        if blocked then stop() end
+        status(name, message)
+    elseif action == "enter" then
+        if not config.autoEnter then adapter:stop(); status("Entrada desactivada", "Activa Entrada con Frozen Watcher al detener la expedicion."); return end
+        local name, message, blocked = adapter:autoEnter(snapshot, config.roster, slot)
+        if blocked then stop() end
+        status(name, message)
+    elseif action == "lost-tow" then
+        adapter:stop()
+        if adapter.towLostAt and os.clock() - adapter.towLostAt > 20 then
+            stop(); status("Enlace perdido sin entrega confirmada", "No se observa el corazon en inventario. Abre Diagnostico.")
+        else status("Verificando entrega o enlace", "Barco detenido. Esperando confirmar el material en inventario; no se repetira la entrada.") end
+    elseif action == "return" or action == "search" then
+        if slot ~= 1 then
+            local seated, message = adapter:board(snapshot.boat, false, slot)
+            status(action == "return" and "Llevando el corazon a Tiki" or "Acompanando al Capitan",
+                seated and "Sentado en el barco del Capitan; esperando su navegacion." or message)
+            return
+        end
+        if not config.home or not config.heading then
+            adapter:stop(); status("Falta Tiki y rumbo", "Deten y guarda el muelle de Tiki mirando al mar."); return
+        end
+        local seated, message = adapter:board(snapshot.boat, true, slot)
+        if not seated then status("Subiendo al barco", message); return end
+        if not config.autoSail or (action == "return" and not config.autoReturn) then
+            adapter:stop(); status("A bordo", "Navegacion automatica desactivada."); return
+        end
+        local crewReady, why = adapter:crewAboard(config.roster, snapshot.boat)
+        if not crewReady then adapter:stop(); status("Esperando tripulantes", why); return end
+        local destination = action == "return" and config.home.Position
+            or snapshot.seat.Position + config.heading * 2000
+        local arrived, why = adapter:sail(snapshot.seat, destination)
+        if action == "return" and arrived then
+            status("En Tiki / esperando entrega", "No se confirma exito hasta observar el material en inventario.")
+        else
+            status(action == "return" and "Llevando el corazon a Tiki" or "Navegando / buscando evento", why)
+        end
+    end
+end
+
+task.spawn(function()
+    while session.alive do
+        local ok, err = pcall(step)
+        if not ok then
+            stop(); status("Error / detenido", tostring(err):sub(1, 200) .. " / abre Diagnostico.")
+        end
+        local receipt = Core.receipt(session.ledger, "clue", player.UserId)
+        ui:update(phase, reason, receipt, {running = running, paused = paused,
+            elapsed = startedAt and math.floor(os.clock() - startedAt) or 0})
+        task.wait(0.25)
+    end
+end)
