@@ -379,7 +379,9 @@ function Game:moveTo(position)
         return true
     end
     if humanoid.Sit then humanoid.Sit = false; return false, "Dejando el asiento." end
-    if not self.moveGoal or (self.moveGoal - position).Magnitude > 12 or self.moveRoot ~= root then
+    local finished = not self.movement or self.movement.PlaybackState == Enum.PlaybackState.Completed
+        or self.movement.PlaybackState == Enum.PlaybackState.Cancelled
+    if finished or not self.moveGoal or (self.moveGoal - position).Magnitude > 4 or self.moveRoot ~= root then
         if self.movement then self.movement:Cancel() end
         self.moveGoal, self.moveRoot, self.moveAt = position, root, os.clock()
         self.movement = self.tweenService:Create(root, TweenInfo.new(math.max(distance / 120, 0.1), Enum.EasingStyle.Linear),
@@ -403,6 +405,14 @@ function Game:nearNpc(name)
     return self:moveTo(target.Position + target.CFrame.LookVector * 5)
 end
 
+function Game:followCaptain(captainId)
+    local captain = self.players:GetPlayerByUserId(captainId)
+    local target = captain and captain.Character and captain.Character:FindFirstChild("HumanoidRootPart")
+    if not target then return false, "Capitan no visible en este cliente; acercate para cargar su personaje." end
+    local ready, message = self:moveTo(target.Position + Vector3.new(4, 2, 0))
+    return ready, ready and "Junto al capitan; esperando que aparezca su Beast Hunter." or message
+end
+
 function Game:board(boat, pilot, slot)
     if not boat then return false, "Esperando Beast Hunter del capitan." end
     local _, humanoid = self:character()
@@ -411,15 +421,36 @@ function Game:board(boat, pilot, slot)
     if humanoid.SeatPart and humanoid.SeatPart:IsDescendantOf(boat) then
         humanoid.Sit = false
     end
+    local function available(seat)
+        if seat.Occupant and seat.Occupant ~= humanoid then return false end
+        local weld = seat:FindFirstChild("SeatWeld")
+        if weld and weld:IsA("Weld") then
+            local body = weld.Part0 == seat and weld.Part1 or weld.Part0
+            if body and not body:IsDescendantOf(self.player.Character) then return false end
+        end
+        return true
+    end
     local candidates = {}
     for _, seat in ipairs(boat:GetDescendants()) do
         if not Game.weaponStation(seat, boat)
             and ((pilot and seat:IsA("VehicleSeat")) or (not pilot and seat:IsA("Seat"))) then
-            if not seat.Occupant or seat.Occupant == humanoid then table.insert(candidates, seat) end
+            table.insert(candidates, seat)
         end
     end
     if #candidates == 0 then return false, "No se observa un asiento libre para tu plaza." end
-    local seat = candidates[1 + ((slot - 1) % #candidates)]
+    local seat = self.boardSeat
+    if self.boardBoat ~= boat or self.boardSlot ~= slot or not seat
+        or not seat:IsDescendantOf(boat) or not available(seat) then
+        seat = nil
+        -- Index the complete list, rather than a shrinking list of free seats.
+        local preferred = pilot and 1 or math.max(1, (slot or 2) - 1)
+        for offset = 0, #candidates - 1 do
+            local candidate = candidates[1 + ((preferred - 1 + offset) % #candidates)]
+            if available(candidate) then seat = candidate; break end
+        end
+        self.boardSeat, self.boardBoat, self.boardSlot = seat, boat, slot
+    end
+    if not seat then return false, "Asientos ocupados; esperando uno libre." end
     local ready, reason = self:moveTo(seat.Position + Vector3.new(0, 2, 0))
     if ready then seat:Sit(humanoid) end
     return false, reason or "Sentandose en el barco."
@@ -490,6 +521,14 @@ function Game:diagnostic(roster)
     local boat = roster[1] and self:boat(roster[1])
     if boat then
         table.insert(lines, "Barco=" .. boat:GetFullName())
+        for _, seat in ipairs(boat:GetDescendants()) do
+            if seat:IsA("Seat") or seat:IsA("VehicleSeat") then
+                table.insert(lines, "Asiento=" .. seat:GetFullName() .. " clase=" .. seat.ClassName
+                    .. " arma=" .. tostring(Game.weaponStation(seat, boat))
+                    .. " ocupado=" .. tostring(seat.Occupant ~= nil)
+                    .. " weld=" .. tostring(seat:FindFirstChild("SeatWeld") ~= nil))
+            end
+        end
         local limit = 0
         for _, obj in ipairs(boat:GetDescendants()) do
             if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("ProximityPrompt")
@@ -1245,7 +1284,11 @@ local function step()
         local seated, message = adapter:board(snapshot.boat, slot == 1, slot)
         status(slot == 1 and "Ocupando el timon" or "Subiendo al barco", seated and "Embarque confirmado." or message)
     elseif action == "boat" then
-        if slot ~= 1 then status("Esperando barco", "El Capitan debe comprar su Beast Hunter."); return end
+        if slot ~= 1 then
+            local _, message = adapter:followCaptain(config.roster[1])
+            status("Siguiendo al capitan", message)
+            return
+        end
         if not config.autoBoat then status("Compra de barco desactivada", "Compra el Beast Hunter manualmente."); return end
         if not config.home then status("Falta muelle de Tiki", "Deten y guarda Tiki mirando hacia mar abierto."); return end
         local ready, message = adapter:moveTo(config.home.Position)
